@@ -1,0 +1,242 @@
+# Starbase Vision Attendance
+
+Automated facial-recognition attendance and ERP-sync system for **Starbase Dhaka**, **Coal and Coffee**, **Skyfall**, and **Data Sis Limited**.
+
+---
+
+## Repository Layout
+
+```
+starbase-vision-attendance/
+├── docker-compose.yml          # PostgreSQL (pgvector) + Redis
+├── database/init.sql           # Schema: employees, face_embeddings, attendance_events, flagged_reviews
+├── .env / .env.example         # All runtime config — never commit secrets
+├── vision-worker/              # Python face-recognition attendance loop
+├── backend-api/                # FastAPI REST service + ERP sync worker
+├── admin-dashboard/            # React 18 + Vite + Tailwind admin UI
+├── scripts/
+│   └── reindex_embeddings.py   # GPU migration utility (re-computes all embeddings)
+└── data/
+    ├── enrolled_photos/        # Archived raw JPEGs per employee
+    └── flagged_captures/       # Borderline face crops pending HR review
+```
+
+---
+
+## Prerequisites
+
+| Tool | Version | Purpose |
+|------|---------|---------|
+| Docker Desktop | ≥ 4.x | Runs PostgreSQL + Redis |
+| Python | ≥ 3.11 | vision-worker + backend-api |
+| Node.js | ≥ 20 LTS | admin-dashboard |
+
+---
+
+## (a) Local Laptop CPU + Webcam Demo — 4 Commands
+
+> **Runs entirely on CPU using the built-in webcam. No GPU required.**
+
+```powershell
+# 1. Start the database and cache
+docker compose up -d
+
+# 2. Install and launch the backend API
+cd backend-api
+python -m venv .venv && .\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+uvicorn main:app --port 8000 --reload
+
+# 3. In a new terminal — start the vision worker
+cd vision-worker
+python -m venv .venv && .\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+python worker.py
+
+# 4. In a new terminal — start the admin dashboard
+cd admin-dashboard
+npm install
+npm run dev
+# Open http://localhost:5173
+```
+
+> **Default `.env` values used here:**
+> - `INFERENCE_DEVICE=cpu` → `buffalo_sc` model, 320×320 det_size
+> - `CAMERA_SOURCE=0` → USB/built-in webcam via DirectShow
+> - `ERP_DRY_RUN=true` → logs ERP payloads, no live POST
+> - `HEADLESS_MODE=false` → shows OpenCV preview window
+
+---
+
+## (b) Switching to NVIDIA GPU Server + RTSP IP Camera
+
+### Step 1 — Update `.env`
+
+```dotenv
+INFERENCE_DEVICE=cuda
+CAMERA_SOURCE=rtsp://admin:password@192.168.1.64:554/stream1
+CAMERA_ID=starbase_entrance_01
+```
+
+### Step 2 — Re-index all enrolled face embeddings
+
+The `buffalo_l` CUDA model produces embeddings in a **different weight distribution** than `buffalo_sc` (CPU). All existing embeddings must be recomputed from the archived raw JPEGs before the worker can match faces accurately.
+
+```powershell
+# From the project root, with the vision-worker venv active:
+cd vision-worker
+.\.venv\Scripts\Activate.ps1
+
+cd ..
+python scripts/reindex_embeddings.py
+```
+
+**Expected output:**
+```
+==========================================================
+  Starbase Vision — Embedding Re-index Utility
+  INFERENCE_DEVICE : cuda
+  ENROLLED_DIR     : ...\data\enrolled_photos
+==========================================================
+Loading InsightFace model 'buffalo_l' on 'cuda'
+Model ready.
+Found 12 employee folder(s) to process.
+── EMP-001 (5 image(s))
+    ✓  01_front.jpg
+    ✓  02_slight_left.jpg
+    ...
+  ✅  EMP-001: 5 embedding(s) written to DB.
+...
+==========================================================
+  RE-INDEX AUDIT REPORT
+  Employees re-indexed   : 12
+  Total embeddings saved : 56
+==========================================================
+```
+
+### Step 3 — Restart the services
+
+```powershell
+# Stop worker, restart with CUDA env active
+python worker.py
+
+# Restart API (also reads INFERENCE_DEVICE for enrollment endpoint)
+uvicorn main:app --port 8000
+```
+
+> **Why both services read `INFERENCE_DEVICE`:**  
+> The `/api/enroll` endpoint uses the same InsightFace model to compute embeddings when enrolling new staff. If the worker uses CUDA (`buffalo_l`) but the API uses CPU (`buffalo_sc`), embeddings will be in incompatible vector spaces and cosine similarity will return junk. `ARCHITECTURE.md` rule #2: *Embedding dimension is always 512 — both services MUST share the same model.*
+
+---
+
+## (c) Enabling Live ERP Sync (Shadow Mode → Production)
+
+### Shadow Mode (safe default)
+
+```dotenv
+ERP_DRY_RUN=true
+```
+
+The ERP sync worker (`erp_sync.py`) logs every payload it *would* POST, marks rows `erp_synced=TRUE`, and never contacts the ERP server. Use this during initial rollout to validate that punch data looks correct in `attendance_events` without affecting payroll.
+
+### Validating Shadow Mode output
+
+```powershell
+cd backend-api
+python erp_sync.py
+# Look for lines like:
+# [DRY RUN] Would POST: {"employee_code": "EMP-001", "punch_time": "...", ...}
+```
+
+Cross-check a sample of rows in the admin dashboard (**Live Attendance** tab) against HR records. When satisfied:
+
+### Going Live
+
+```dotenv
+ERP_DRY_RUN=false
+```
+
+```powershell
+# Run once manually to sync the backlog
+python erp_sync.py
+
+# Schedule for production (Windows Task Scheduler or cron):
+# Every 5 minutes:
+#   python C:\...\backend-api\erp_sync.py
+```
+
+The script retries failed POSTs up to 3 times with exponential back-off (1s → 3s → 7s). Rows that fail all retries remain `erp_synced=FALSE` and will be retried on the next scheduled run.
+
+---
+
+## Confidence Gate Quick Reference
+
+| Cosine Similarity | Action |
+|-------------------|--------|
+| `> 0.65` | ✅ Verified — Redis lock (300s TTL) → `attendance_events` |
+| `0.45 – 0.65` | ⚠️ Borderline — crop saved → `flagged_reviews` (HR review required) |
+| `< 0.45` | ❌ Unknown / Guest — silently ignored |
+
+---
+
+## ERP Sync Payload Schema
+
+```json
+{
+  "employee_code": "EMP-001",
+  "punch_time": "2026-11-12T09:03:17+06:00",
+  "device_id": "starbase_entrance_01",
+  "verification_method": "face_recognition",
+  "confidence": 0.8731
+}
+```
+
+---
+
+## Admin Dashboard Tabs
+
+| Tab | URL | Purpose |
+|-----|-----|---------|
+| Live Attendance | `/` | KPI cards + searchable table, polls every 4s |
+| Staff Enrollment | `/` → Enrollment tab | Webcam capture (5 angles) or file upload → `POST /api/enroll` |
+| Flagged Reviews | `/` → Reviews tab | Approve / reject borderline detections |
+
+---
+
+## Useful Commands
+
+```powershell
+# Check DB health
+docker compose exec db psql -U starbase -d attendance_db -c "\dt"
+
+# View today's attendance directly in DB
+docker compose exec db psql -U starbase -d attendance_db \
+  -c "SELECT * FROM daily_attendance_summary WHERE work_date = CURRENT_DATE;"
+
+# Flush Redis locks (useful for testing)
+docker compose exec redis redis-cli FLUSHALL
+
+# Re-index embeddings (CPU)
+python scripts/reindex_embeddings.py
+
+# Run ERP sync once manually
+cd backend-api && python erp_sync.py
+```
+
+---
+
+## Environment Variable Reference
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `INFERENCE_DEVICE` | `cpu` | `cpu` → buffalo_sc (320px) \| `cuda` → buffalo_l (640px) |
+| `CAMERA_SOURCE` | `0` | `0` = webcam \| `rtsp://...` = IP camera |
+| `CAMERA_ID` | `starbase_entrance_01` | Identifier stored in attendance events |
+| `BRANCH_NAME` | `Starbase Dhaka` | Branch tag for new enrollments |
+| `HEADLESS_MODE` | `false` | `true` = no OpenCV window (server deployment) |
+| `ERP_DRY_RUN` | `true` | `true` = log only \| `false` = live ERP POST |
+| `ERP_WEBHOOK_URL` | `http://localhost:9000/...` | ERP punch endpoint |
+| `ERP_API_KEY` | `dev-token` | Bearer token for ERP auth |
+| `POSTGRES_*` | see `.env.example` | PostgreSQL connection details |
+| `REDIS_HOST/PORT` | `localhost:6379` | Redis connection |
+

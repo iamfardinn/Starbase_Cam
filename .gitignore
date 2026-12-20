@@ -1,0 +1,5 @@
+.env
+.venv/
+docker-installer.exe
+__pycache__/
+*.pyc
