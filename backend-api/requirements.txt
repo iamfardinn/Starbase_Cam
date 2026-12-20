@@ -1,0 +1,12 @@
+fastapi
+uvicorn[standard]
+python-multipart
+httpx
+psycopg2-binary
+pgvector
+insightface
+onnxruntime
+opencv-python
+numpy
+python-dotenv
+

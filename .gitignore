@@ -3,3 +3,7 @@
 docker-installer.exe
 __pycache__/
 *.pyc
+node_modules/
+dist/
+data/
+*.log
